@@ -1,23 +1,26 @@
 package juloo.keyboard2;
 
 import android.annotation.SuppressLint;
-import android.os.Looper;
 import android.os.Handler;
-import android.text.InputType;
+import android.os.Looper;
 import android.view.KeyCharacterMap;
 import android.view.KeyEvent;
-import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.ExtractedText;
 import android.view.inputmethod.ExtractedTextRequest;
 import android.view.inputmethod.InputConnection;
 import java.util.Iterator;
+import juloo.keyboard2.suggestions.Suggestions;
 
 public final class KeyEventHandler
   implements Config.IKeyEventHandler,
-             ClipboardHistoryService.ClipboardPasteCallback
+             ClipboardHistoryService.ClipboardPasteCallback,
+             CurrentlyTypedWord.Callback
 {
+  Config _config;
   IReceiver _recv;
   Autocapitalisation _autocap;
+  Suggestions _suggestions;
+  CurrentlyTypedWord _typedword;
   /** State of the system modifiers. It is updated whether a modifier is down
       or up and a corresponding key event is sent. */
   Pointers.Modifiers _mods;
@@ -28,26 +31,39 @@ public final class KeyEventHandler
   /** Whether to force sending arrow keys to move the cursor when
       [setSelection] could be used instead. */
   boolean _move_cursor_force_fallback = false;
+  /** Remember the action that was handled. This is used by autocorrect. */
+  LastAction _last_action = null;
+  LastAction _next_last_action = null;
 
-  public KeyEventHandler(IReceiver recv)
+  public KeyEventHandler(Config conf, IReceiver recv, Suggestions sg)
   {
+    _config = conf;
     _recv = recv;
-    _autocap = new Autocapitalisation(recv.getHandler(),
+    Handler handler = recv.getHandler();
+    _autocap = new Autocapitalisation(handler,
         this.new Autocapitalisation_callback());
     _mods = Pointers.Modifiers.EMPTY;
+    _suggestions = sg;
+    _typedword = new CurrentlyTypedWord(handler, this);
   }
 
   /** Editing just started. */
-  public void started(EditorInfo info)
+  public void started()
   {
-    _autocap.started(info, _recv.getCurrentInputConnection());
-    _move_cursor_force_fallback = should_move_cursor_force_fallback(info);
+    InputConnection ic = _recv.getCurrentInputConnection();
+    _autocap.started(_config, ic);
+    _typedword.started(_config, ic);
+    _suggestions.started();
+    _move_cursor_force_fallback =
+      _config.editor_config.should_move_cursor_force_fallback;
+    _last_action = null;
   }
 
   /** Selection has been updated. */
-  public void selection_updated(int oldSelStart, int newSelStart)
+  public void selection_updated(int oldSelStart, int newSelStart, int newSelEnd)
   {
     _autocap.selection_updated(oldSelStart, newSelStart);
+    _typedword.selection_updated(oldSelStart, newSelStart, newSelEnd);
   }
 
   /** A key is being pressed. There will not necessarily be a corresponding
@@ -88,6 +104,7 @@ public final class KeyEventHandler
   {
     if (key == null)
       return;
+    _next_last_action = LastAction.OTHER;
     Pointers.Modifiers old_mods = _mods;
     update_meta_state(mods);
     switch (key.getKind())
@@ -101,8 +118,10 @@ public final class KeyEventHandler
       case Compose_pending: _recv.set_compose_pending(true); break;
       case Slider: handle_slider(key.getSlider(), key.getSliderRepeat(), false); break;
       case Macro: evaluate_macro(key.getMacro()); break;
+      case Stateful: handle_stateful(key.getStateful()); break;
     }
     update_meta_state(old_mods);
+    _last_action = _next_last_action;
   }
 
   @Override
@@ -112,9 +131,39 @@ public final class KeyEventHandler
   }
 
   @Override
+  public void suggestion_entered(String text)
+  {
+    suggestion_entered(text, _config.suggestions_add_space);
+  }
+
+  public void suggestion_entered(String text, boolean add_space_after)
+  {
+    if (add_space_after)
+      text = text + " ";
+    String old = _typedword.get();
+    int cur_rel = _typedword.cursor_relative();
+    replace_surrounding_text(old.length() + cur_rel, -cur_rel, text);
+    last_replaced_word = old;
+    last_replacement_word_len = text.length();
+    _next_last_action = LastAction.SUGGESTION_ENTERED;
+  }
+
+  @Override
   public void paste_from_clipboard_pane(String content)
   {
     send_text(content);
+  }
+
+  @Override
+  public void currently_typed_word(String word)
+  {
+    _suggestions.currently_typed_word(word);
+  }
+
+  public void dictionary_changed()
+  {
+    // Refresh the suggestions immediately after dictionary changed.
+    _suggestions.currently_typed_word(_typedword.get());
   }
 
   /** Update [_mods] to be consistent with the [mods], sending key events if
@@ -203,16 +252,34 @@ public final class KeyEventHandler
           metaState, KeyCharacterMap.VIRTUAL_KEYBOARD, 0,
           KeyEvent.FLAG_SOFT_KEYBOARD | KeyEvent.FLAG_KEEP_TOUCH_MODE));
     if (eventAction == KeyEvent.ACTION_UP)
+    {
       _autocap.event_sent(eventCode, metaState);
+      _typedword.event_sent(eventCode, metaState);
+    }
   }
 
-  void send_text(CharSequence text)
+  void send_text(String text)
   {
     InputConnection conn = _recv.getCurrentInputConnection();
     if (conn == null)
       return;
-    conn.commitText(text, 1);
     _autocap.typed(text);
+    _typedword.typed(text);
+    conn.commitText(text, 1);
+  }
+
+  void replace_surrounding_text(int remove_before, int remove_after,
+      String new_text)
+  {
+    InputConnection conn = _recv.getCurrentInputConnection();
+    if (conn == null)
+      return;
+    conn.beginBatchEdit();
+    conn.deleteSurroundingText(remove_before, remove_after);
+    conn.commitText(new_text, 1);
+    _typedword.remove_surrounding_text(remove_before, remove_after);
+    _typedword.typed(new_text);
+    conn.endBatchEdit();
   }
 
   /** See {!InputConnection.performContextMenuAction}. */
@@ -229,9 +296,9 @@ public final class KeyEventHandler
   {
     switch (ev)
     {
-      case COPY: if(is_selection_not_empty()) send_context_menu_action(android.R.id.copy); break;
+      case COPY: if(_typedword.is_selection_not_empty()) send_context_menu_action(android.R.id.copy); break;
       case PASTE: send_context_menu_action(android.R.id.paste); break;
-      case CUT: if(is_selection_not_empty()) send_context_menu_action(android.R.id.cut); break;
+      case CUT: if(_typedword.is_selection_not_empty()) send_context_menu_action(android.R.id.cut); break;
       case SELECT_ALL: send_context_menu_action(android.R.id.selectAll); break;
       case SHARE: send_context_menu_action(android.R.id.shareText); break;
       case PASTE_PLAIN: send_context_menu_action(android.R.id.pasteAsPlainText); break;
@@ -243,6 +310,8 @@ public final class KeyEventHandler
       case DELETE_WORD: send_key_down_up(KeyEvent.KEYCODE_DEL, KeyEvent.META_CTRL_ON | KeyEvent.META_CTRL_LEFT_ON); break;
       case FORWARD_DELETE_WORD: send_key_down_up(KeyEvent.KEYCODE_FORWARD_DEL, KeyEvent.META_CTRL_ON | KeyEvent.META_CTRL_LEFT_ON); break;
       case SELECTION_CANCEL: cancel_selection(); break;
+      case SPACE_BAR: handle_space_bar(); break;
+      case BACKSPACE: handle_backspace(); break;
     }
   }
 
@@ -271,6 +340,19 @@ public final class KeyEventHandler
       case Cursor_down: move_cursor_vertical(r); break;
       case Selection_cursor_left: move_cursor_sel(r, true, key_down); break;
       case Selection_cursor_right: move_cursor_sel(r, false, key_down); break;
+    }
+  }
+
+  void handle_stateful(KeyValue.Stateful st)
+  {
+    switch (st)
+    {
+      case Complete_first:
+      case Complete_second:
+      case Complete_third:
+      case Complete_emoji:
+        suggestion_entered(st.toString());
+        break;
     }
   }
 
@@ -385,7 +467,7 @@ public final class KeyEventHandler
   void evaluate_macro_loop(final KeyValue[] keys, int i, Pointers.Modifiers mods, final boolean autocap_paused)
   {
     boolean should_delay = false;
-    KeyValue kv = KeyModifier.modify(keys[i], mods);
+    KeyValue kv = KeyModifier.modify_no_modmap(keys[i], mods);
     if (kv != null)
     {
       if (kv.hasFlagsAny(KeyValue.FLAG_LATCH))
@@ -457,29 +539,54 @@ public final class KeyEventHandler
     if (et == null) return;
     final int curs = et.selectionStart;
     // Notify the receiver as Android's [onUpdateSelection] is not triggered.
-    if (conn.setSelection(curs, curs));
+    if (conn.setSelection(curs, curs))
       _recv.selection_state_changed(false);
   }
 
-  boolean is_selection_not_empty()
+  /** The word that was replaced by a suggestion when the last action was to
+      enter a suggestion (with the space bar or the candidates view) or [null]
+      otherwise. */
+  String last_replaced_word = null;
+  /** Length of the text before the cursor that should be replaced by
+      backspace. */
+  int last_replacement_word_len = 0;
+
+  /** Implement autocorrect when enabled in the settings. */
+  void handle_space_bar()
   {
-    InputConnection conn = _recv.getCurrentInputConnection();
-    if (conn == null) return false;
-    return (conn.getSelectedText(0) != null);
+    if (_config.space_bar_auto_complete && _suggestions.count > 0
+        && !_typedword.is_selection_not_empty()
+        && _typedword.cursor_relative() == 0
+        && _last_action == LastAction.OTHER)
+    {
+      // Don't replace the typed word if unecessary to avoid flickering
+      String w = _suggestions.suggestions[0];
+      if (!w.equals(_typedword.get()))
+      {
+        suggestion_entered(w, true);
+        return;
+      }
+    }
+    send_text(" ");
   }
 
-  /** Workaround some apps which answers to [getExtractedText] but do not react
-      to [setSelection] while returning [true]. */
-  boolean should_move_cursor_force_fallback(EditorInfo info)
+  /** Undo the last autocorrect. */
+  void handle_backspace()
   {
-    // This catch Acode: which sets several variations at once.
-    if ((info.inputType & InputType.TYPE_MASK_VARIATION & InputType.TYPE_TEXT_VARIATION_PASSWORD) != 0)
-      return true;
-    // Godot editor: Doesn't handle setSelection() but returns true.
-    return info.packageName.startsWith("org.godotengine.editor");
+    if (_last_action == LastAction.SUGGESTION_ENTERED
+        && last_replaced_word != null)
+    {
+      replace_surrounding_text(last_replacement_word_len, 0, last_replaced_word + " ");
+      last_replaced_word = null;
+      _next_last_action = LastAction.SUGGESTION_UNDO;
+    }
+    else
+    {
+      send_key_down_up(KeyEvent.KEYCODE_DEL);
+    }
   }
 
-  public static interface IReceiver
+  public static interface IReceiver extends Suggestions.Callback
   {
     public void handle_event_key(KeyValue.Event ev);
     public void set_shift_state(boolean state, boolean lock);
@@ -499,5 +606,12 @@ public final class KeyEventHandler
       else if (should_disable)
         _recv.set_shift_state(false, false);
     }
+  }
+
+  public static enum LastAction
+  {
+    SUGGESTION_ENTERED,
+    SUGGESTION_UNDO,
+    OTHER
   }
 }

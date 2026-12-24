@@ -14,6 +14,8 @@ public final class LayoutModifier
   static KeyboardData.Row number_row_no_symbols;
   static KeyboardData.Row number_row_symbols;
   static KeyboardData num_pad;
+  // Not used in this file but defined here for convenience.
+  public static KeyboardData.Row split_middle_column;
 
   /** Update the layout according to the configuration.
    *  - Remove the switching key if it isn't needed
@@ -31,7 +33,7 @@ public final class LayoutModifier
     final Set<KeyValue> remove_keys = new HashSet<KeyValue>();
     // Make sure the config key is accessible to avoid being locked in a custom
     // layout.
-    extra_keys.put(KeyValue.getKeyByName("config"), KeyboardData.PreferredPos.ANYWHERE);
+    extra_keys.put(KeyValue.CONFIG, KeyboardData.PreferredPos.ANYWHERE);
     extra_keys.putAll(globalConfig.extra_keys_param);
     extra_keys.putAll(globalConfig.extra_keys_custom);
     // Number row and numpads are added after the modification pass to allow
@@ -41,16 +43,26 @@ public final class LayoutModifier
     if (globalConfig.show_numpad)
     {
       added_numpad = modify_numpad(num_pad, kw);
-      remove_keys.addAll(added_numpad.getKeys().keySet());
     }
-    else if (globalConfig.add_number_row && !kw.embedded_number_row) // The numpad removes the number row
+    else if (!kw.embedded_number_row) // The numpad removes the number row
     {
-      added_number_row = modify_number_row(globalConfig.number_row_symbols ? number_row_symbols : number_row_no_symbols, kw);
-      remove_keys.addAll(added_number_row.getKeys(0).keySet());
+      switch (globalConfig.number_row)
+      {
+        case No_number_row: break;
+        case No_symbols:
+          added_number_row = add_number_row(number_row_no_symbols, kw, remove_keys);
+          break;
+        case Symbols:
+          added_number_row = add_number_row(number_row_symbols, kw, remove_keys);
+          break;
+      }
     }
     // Add the bottom row before computing the extra keys
     if (kw.bottom_row)
       kw = kw.insert_row(bottom_row, kw.rows.size());
+    // Split the layout in landscape orientation
+    if (globalConfig.split_layout)
+      kw = LayoutLandscapeModifier.transform_to_landscape(kw);
     // Compose keys to add to the layout
     // 'extra_keys_keyset' reflects changes made to 'extra_keys'
     Set<KeyValue> extra_keys_keyset = extra_keys.keySet();
@@ -98,7 +110,7 @@ public final class LayoutModifier
           case Char:
             char prev_c = key.getChar();
             char c = prev_c;
-            if (globalConfig.inverse_numpad)
+            if (globalConfig.numpad_layout.equals(Config.Numpad_layout.Low_first))
               c = inverse_numpad_char(c);
             if (map_digit != -1)
             {
@@ -124,11 +136,15 @@ public final class LayoutModifier
   }
 
   /** Modify the number row according to [main_kw]'s script. */
-  static KeyboardData.Row modify_number_row(KeyboardData.Row row,
-      KeyboardData main_kw)
+  static KeyboardData.Row add_number_row(KeyboardData.Row row,
+      KeyboardData main_kw, Set<KeyValue> remove_keys)
   {
     KeyboardData.MapKeyValues m = numpad_script_map(main_kw.numpad_script);
-    return m == null ? row : row.mapKeys(m);
+    KeyboardData.Row r = (m == null) ? row : row.mapKeys(m);
+    if (globalConfig.split_layout)
+      r = LayoutLandscapeModifier.transform_number_row(r);
+    remove_keys.addAll(r.getKeys(0).keySet());
+    return r;
   }
 
   static KeyboardData.MapKeyValues numpad_script_map(String numpad_script)
@@ -149,21 +165,21 @@ public final class LayoutModifier
    */
   static KeyValue modify_key(KeyValue orig)
   {
+    EditorConfig ec = globalConfig.editor_config;
     switch (orig.getKind())
     {
       case Event:
         switch (orig.getEvent())
         {
           case CHANGE_METHOD_PICKER:
-            if (globalConfig.switch_input_immediate)
-              return KeyValue.getKeyByName("change_method_prev");
-            break;
+            switch (globalConfig.change_method_key_replacement)
+            {
+              case Prev: return KeyValue.CHANGE_METHOD_PREV;
+              case Next: return KeyValue.CHANGE_METHOD_NEXT;
+              case Picker: return KeyValue.CHANGE_METHOD;
+            }
           case ACTION:
-            if (globalConfig.actionLabel == null)
-              return null; // Remove the action key
-            if (globalConfig.swapEnterActionKey)
-              return KeyValue.getKeyByName("enter");
-            return KeyValue.makeActionKey(globalConfig.actionLabel);
+            return ec.action_key_replacement;
           case SWITCH_FORWARD:
             return (globalConfig.layouts.size() > 1) ? orig : null;
           case SWITCH_BACKWARD:
@@ -177,8 +193,8 @@ public final class LayoutModifier
         switch (orig.getKeyevent())
         {
           case KeyEvent.KEYCODE_ENTER:
-            if (globalConfig.swapEnterActionKey && globalConfig.actionLabel != null)
-              return KeyValue.makeActionKey(globalConfig.actionLabel);
+            if (ec.enter_key_replacement != null)
+              return ec.enter_key_replacement;
             break;
         }
         break;
@@ -209,6 +225,7 @@ public final class LayoutModifier
       number_row_symbols = KeyboardData.load_row(res, R.xml.number_row);
       bottom_row = KeyboardData.load_row(res, R.xml.bottom_row);
       num_pad = KeyboardData.load_num_pad(res);
+      split_middle_column = KeyboardData.load_row(res, R.xml.split_middle_column);
     }
     catch (Exception e)
     {
